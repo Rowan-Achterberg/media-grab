@@ -1,0 +1,168 @@
+'use strict';
+const { app, BrowserWindow, ipcMain, dialog, shell, session, nativeTheme, Menu } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const { DownloadManager } = require('../core/downloader');
+const { Sniffer, REFERER_HEADER } = require('./sniffer');
+
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+if (process.env.MG_SELFTEST) app.commandLine.appendSwitch('no-sandbox');
+
+let win = null;
+let sniffer = null;
+let manager = null;
+let settings = null;
+
+const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
+
+function loadSettings() {
+  const def = { dir: app.getPath('downloads'), threads: 8, segments: 'auto' };
+  try { return { ...def, ...JSON.parse(fs.readFileSync(settingsFile(), 'utf8')) }; } catch { return def; }
+}
+
+function saveSettings() {
+  try { fs.writeFileSync(settingsFile(), JSON.stringify(settings, null, 2)); } catch { /* 忽略 */ }
+}
+
+function send(channel, payload) {
+  if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+}
+
+function overlay() {
+  const dark = nativeTheme.shouldUseDarkColors;
+  return { color: '#00000000', symbolColor: dark ? '#ffffff' : '#1b1b1b', height: 40 };
+}
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1200, height: 780, minWidth: 940, minHeight: 600,
+    title: 'MediaGrab',
+    titleBarStyle: 'hidden',
+    titleBarOverlay: overlay(),
+    backgroundMaterial: 'mica',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#202020' : '#f3f3f3',
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true, nodeIntegration: false, sandbox: true,
+    },
+  });
+  win.once('ready-to-show', () => win.show());
+  win.loadFile(path.join(__dirname, '../../dist/index.html'));
+  win.on('closed', () => { win = null; });
+  nativeTheme.on('updated', () => {
+    if (!win || win.isDestroyed()) return;
+    try { win.setTitleBarOverlay(overlay()); } catch { /* 非 Windows */ }
+    send('theme', nativeTheme.shouldUseDarkColors);
+  });
+}
+
+function setup() {
+  settings = loadSettings();
+  const ses = session.fromPartition('persist:mediagrab');
+  // 去掉 UA 里的 Electron 标记，避免网站返回不同的页面
+  ses.setUserAgent(ses.getUserAgent().replace(/\s(Electron|media-grab|MediaGrab)\/\S+/g, ''));
+
+  sniffer = new Sniffer(ses);
+  sniffer.on('item', (item) => send('sniff:item', item));
+  sniffer.on('remove', (id) => send('sniff:remove', id));
+  sniffer.on('state', (state) => send('sniff:state', state));
+
+  manager = new DownloadManager({
+    threads: settings.threads,
+    // 用嗅探窗口的同一个会话下载，自动带上登录 Cookie 和系统代理
+    fetchImpl: (url, init = {}) => {
+      const headers = {};
+      for (const [k, v] of Object.entries(init.headers || {})) {
+        const key = k.toLowerCase();
+        if (key === 'referer') headers[REFERER_HEADER] = v;
+        else if (key !== 'user-agent' && key !== 'cookie') headers[k] = v;
+      }
+      return ses.fetch(url, { ...init, headers });
+    },
+  });
+  manager.on('update', (list) => {
+    send('dl:update', list);
+    if (win && !win.isDestroyed()) {
+      const active = list.filter((t) => ['queued', 'downloading', 'merging'].includes(t.status));
+      const p = active.length ? active.reduce((s, t) => s + t.progress, 0) / active.length : -1;
+      win.setProgressBar(p); // 任务栏图标上的进度
+    }
+  });
+
+  ipcMain.handle('settings:get', () => ({ ...settings, dark: nativeTheme.shouldUseDarkColors, cpus: require('os').cpus().length }));
+  ipcMain.handle('settings:set', (e, patch) => {
+    settings = { ...settings, ...patch };
+    if (patch.threads) manager.setThreads(patch.threads);
+    saveSettings();
+    return settings;
+  });
+  ipcMain.handle('dialog:pickDir', async () => {
+    const r = await dialog.showOpenDialog(win, { title: '选择保存位置', defaultPath: settings.dir, properties: ['openDirectory', 'createDirectory'] });
+    if (r.canceled || !r.filePaths[0]) return null;
+    settings.dir = r.filePaths[0];
+    saveSettings();
+    return settings.dir;
+  });
+  ipcMain.handle('sniff:start', (e, url, visible) => {
+    let u = String(url || '').trim();
+    if (u && !/^https?:\/\//i.test(u)) u = `https://${u}`;
+    try { new URL(u); } catch { return { error: '请输入有效的网页链接' }; }
+    sniffer.start(u, { visible: Boolean(visible) });
+    return { ok: true };
+  });
+  ipcMain.handle('sniff:stop', () => sniffer.stop());
+  ipcMain.handle('dl:start', (e, items) => {
+    try { fs.mkdirSync(settings.dir, { recursive: true }); } catch { return { error: '无法创建保存位置，请更换文件夹' }; }
+    for (const it of items) {
+      manager.cancel(it.id);
+      manager.tasks.delete(it.id);
+      manager.add({
+        id: it.id, kind: it.kind, url: it.url, referer: it.referer,
+        dir: settings.dir, name: it.name, ext: it.ext, segments: settings.segments,
+      });
+    }
+    return { ok: true };
+  });
+  ipcMain.handle('dl:cancel', (e, id) => manager.cancel(id));
+  ipcMain.handle('dl:cancelAll', () => manager.cancelAll());
+  ipcMain.handle('shell:openDir', () => shell.openPath(settings.dir));
+  ipcMain.handle('shell:showItem', (e, p) => { if (p && fs.existsSync(p)) shell.showItemInFolder(p); else shell.openPath(settings.dir); });
+}
+
+async function selfTest(url) {
+  // 无界面自检：分析一个页面并全部下载，结果以 JSON 打印。用于自动化测试。
+  const out = process.env.MG_SELFTEST_DIR || app.getPath('temp');
+  const found = new Map();
+  sniffer.on('item', (i) => found.set(i.id, i));
+  sniffer.on('remove', (id) => found.delete(id));
+  await new Promise((resolve) => {
+    sniffer.on('state', (s) => { if (!s.running) resolve(); });
+    sniffer.start(url, { visible: false });
+  });
+  const items = [...found.values()].filter((i) => !i.disabled);
+  const done = new Promise((resolve) => {
+    if (!items.length) { resolve([]); return; }
+    manager.on('update', (list) => {
+      if (list.length === items.length && list.every((t) => ['done', 'error'].includes(t.status))) resolve(list);
+    });
+  });
+  for (const it of items) manager.add({ ...it, dir: out, segments: 'auto' });
+  const result = await done;
+  console.log(`SELFTEST ${JSON.stringify({ found: [...found.values()], result })}`);
+  app.quit();
+}
+
+app.whenReady().then(() => {
+  Menu.setApplicationMenu(null);
+  setup();
+  if (process.env.MG_SELFTEST) { selfTest(process.env.MG_SELFTEST); return; }
+  createWindow();
+  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+});
+
+app.on('window-all-closed', () => {
+  if (process.env.MG_SELFTEST) return;
+  if (manager) manager.cancelAll();
+  app.quit();
+});

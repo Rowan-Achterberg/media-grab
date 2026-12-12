@@ -1,0 +1,57 @@
+{
+  "name": "media-grab",
+  "productName": "MediaGrab",
+  "version": "1.0.0",
+  "description": "MediaGrab 媒体下载器：识别网页中的音视频并多线程分段下载",
+  "author": "MediaGrab",
+  "license": "MIT",
+  "main": "src/main/main.js",
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node build.mjs && electron .",
+    "test": "node --test test/core.test.js",
+    "dist": "node build.mjs && electron-builder --win --x64 --arm64 --publish never"
+  },
+  "devDependencies": {
+    "@fluentui/react-components": "^9.54.0",
+    "@fluentui/react-icons": "^2.0.258",
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8",
+    "esbuild": "^0.24.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "build": {
+    "appId": "com.mediagrab.app",
+    "productName": "MediaGrab",
+    "files": [
+      "src/main/**",
+      "src/core/**",
+      "dist/**",
+      "package.json"
+    ],
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis"
+        }
+      ],
+      "icon": "build/icon.png",
+      "artifactName": "MediaGrab-Setup-${version}-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "shortcutName": "MediaGrab",
+      "language": "2052",
+      "installerLanguages": [
+        "zh_CN"
+      ]
+    }
+  }
+}
