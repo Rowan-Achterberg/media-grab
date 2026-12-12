@@ -30,7 +30,7 @@ function send(channel, payload) {
 
 function overlay() {
   const dark = nativeTheme.shouldUseDarkColors;
-  return { color: dark ? '#202020' : '#f3f3f3', symbolColor: dark ? '#ffffff' : '#1b1b1b', height: 40 };
+  return { color: '#00000000', symbolColor: dark ? '#ffffff' : '#1b1b1b', height: 40 };
 }
 
 function createWindow() {
@@ -42,15 +42,15 @@ function createWindow() {
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#202020' : '#f3f3f3',
     // 直接显示窗口。之前等 ready-to-show 事件再显示，在部分 Windows 电脑上该事件不触发，
     // 结果程序在后台运行却没有界面。
-    show: true,
-    center: true,
+    backgroundMaterial: 'mica',
+    show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true, nodeIntegration: false, sandbox: true,
     },
   });
   win.loadFile(path.join(__dirname, '../../dist/index.html'));
-  win.webContents.on('did-finish-load', () => { if (win && !win.isVisible()) win.show(); });
+  win.once('ready-to-show', () => win.show());
   win.webContents.on('did-fail-load', (e, code, desc) => {
     dialog.showErrorBox('MediaGrab 无法启动', `界面加载失败：${desc} (${code})`);
   });
