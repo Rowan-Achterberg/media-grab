@@ -3,7 +3,6 @@ name: Build installers
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -37,8 +36,20 @@ jobs:
           name: MediaGrab-installers
           path: release/*.exe
           if-no-files-found: error
+      - name: Read version
+        id: ver
+        shell: bash
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: MediaGrab ${{ steps.ver.outputs.version }}
+          target_commitish: ${{ github.sha }}
           files: release/*.exe
+          body: |
+            - `MediaGrab-Setup-${{ steps.ver.outputs.version }}-x64.exe`：Intel / AMD 电脑
+            - `MediaGrab-Setup-${{ steps.ver.outputs.version }}-arm64.exe`：ARM 电脑
+
+            安装包未做代码签名，首次运行时点“更多信息 → 仍要运行”。

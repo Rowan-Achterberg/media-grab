@@ -17,7 +17,7 @@
 
 ## 安装
 
-到本仓库的 **Actions → Build installers** 下载最新一次构建的产物，或到 **Releases** 下载：
+到本仓库的 **Releases** 页面下载：
 
 | 文件 | 适用电脑 |
 | --- | --- |
@@ -35,7 +35,7 @@ npm test         # 下载内核测试
 npm run dist     # 在 Windows 上生成 x64 和 ARM64 安装包（输出到 release/）
 ```
 
-推送 `v*` 标签（如 `v1.0.0`）会自动构建并发布到 Releases。
+每次推送到 `main` 都会自动构建，并发布到与 `package.json` 版本号对应的 Release（如 `v1.0.0`）。发新版本时先改版本号。
 
 ## 结构
 
