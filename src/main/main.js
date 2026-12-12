@@ -4,6 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const { DownloadManager } = require('../core/downloader');
 const { Sniffer, REFERER_HEADER } = require('./sniffer');
+const library = require('../core/library');
 
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 if (process.env.MG_SELFTEST) app.commandLine.appendSwitch('no-sandbox');
@@ -12,11 +13,12 @@ let win = null;
 let sniffer = null;
 let manager = null;
 let settings = null;
+const taskMeta = new Map(); // 任务 id -> { rootDir, key }，用于下载完成后登记
 
 const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
 
 function loadSettings() {
-  const def = { dir: app.getPath('downloads'), threads: 8, segments: 'auto' };
+  const def = { dir: app.getPath('downloads'), threads: 8, segments: 'auto', depth: 2 };
   try { return { ...def, ...JSON.parse(fs.readFileSync(settingsFile(), 'utf8')) }; } catch { return def; }
 }
 
@@ -62,6 +64,17 @@ function createWindow() {
   });
 }
 
+/** 按“保存位置/页面标题/中间各级页面”建文件夹并开始下载 */
+function startTask(it, folder) {
+  manager.cancel(it.id);
+  manager.tasks.delete(it.id);
+  taskMeta.set(it.id, { rootDir: library.rootDirFor(settings.dir, folder), key: it.key });
+  manager.add({
+    id: it.id, kind: it.kind, url: it.url, referer: it.referer,
+    dir: library.dirFor(settings.dir, folder, it.subPath), name: it.name, ext: it.ext, segments: settings.segments,
+  });
+}
+
 function setup() {
   settings = loadSettings();
   const ses = session.fromPartition('persist:mediagrab');
@@ -87,6 +100,10 @@ function setup() {
     },
   });
   manager.on('update', (list) => {
+    for (const t of list) {
+      const meta = taskMeta.get(t.id);
+      if (meta && t.status === 'done') { library.recordDownload(meta.rootDir, meta.key, t.dest); taskMeta.delete(t.id); }
+    }
     send('dl:update', list);
     if (win && !win.isDestroyed()) {
       const active = list.filter((t) => ['queued', 'downloading', 'merging'].includes(t.status));
@@ -113,48 +130,50 @@ function setup() {
     let u = String(url || '').trim();
     if (u && !/^https?:\/\//i.test(u)) u = `https://${u}`;
     try { new URL(u); } catch { return { error: '请输入有效的网页链接' }; }
-    sniffer.start(u, { visible: Boolean(visible) });
+    sniffer.start(u, { visible: Boolean(visible), depth: settings.depth });
     return { ok: true };
   });
   ipcMain.handle('sniff:stop', () => sniffer.stop());
-  ipcMain.handle('dl:start', (e, items) => {
-    try { fs.mkdirSync(settings.dir, { recursive: true }); } catch { return { error: '无法创建保存位置，请更换文件夹' }; }
-    for (const it of items) {
-      manager.cancel(it.id);
-      manager.tasks.delete(it.id);
-      manager.add({
-        id: it.id, kind: it.kind, url: it.url, referer: it.referer,
-        dir: settings.dir, name: it.name, ext: it.ext, segments: settings.segments,
-      });
-    }
+  ipcMain.handle('dl:start', (e, items, folder) => {
+    try { fs.mkdirSync(library.rootDirFor(settings.dir, folder), { recursive: true }); } catch { return { error: '无法创建保存位置，请更换文件夹' }; }
+    for (const it of items) startTask(it, folder);
     return { ok: true };
   });
+  ipcMain.handle('fs:existing', (e, folder, items) => library.findExisting(settings.dir, folder, items));
   ipcMain.handle('dl:cancel', (e, id) => manager.cancel(id));
   ipcMain.handle('dl:cancelAll', () => manager.cancelAll());
-  ipcMain.handle('shell:openDir', () => shell.openPath(settings.dir));
+  ipcMain.handle('shell:openDir', (e, folder) => {
+    const dir = library.rootDirFor(settings.dir, folder || '');
+    return shell.openPath(fs.existsSync(dir) ? dir : settings.dir);
+  });
   ipcMain.handle('shell:showItem', (e, p) => { if (p && fs.existsSync(p)) shell.showItemInFolder(p); else shell.openPath(settings.dir); });
 }
 
 async function selfTest(url) {
-  // 无界面自检：分析一个页面并全部下载，结果以 JSON 打印。用于自动化测试。
-  const out = process.env.MG_SELFTEST_DIR || app.getPath('temp');
+  // 无界面自检：分析一个页面并下载推荐项，结果以 JSON 打印。用于自动化测试。
+  settings.dir = process.env.MG_SELFTEST_DIR || app.getPath('temp');
   const found = new Map();
+  let folder = '';
   sniffer.on('item', (i) => found.set(i.id, i));
   sniffer.on('remove', (id) => found.delete(id));
   await new Promise((resolve) => {
-    sniffer.on('state', (s) => { if (!s.running) resolve(); });
-    sniffer.start(url, { visible: false });
+    sniffer.on('state', (st) => { folder = st.folder || folder; if (!st.running) resolve(); });
+    sniffer.start(url, { visible: false, depth: Number(process.env.MG_SELFTEST_DEPTH || 2) });
   });
-  const items = [...found.values()].filter((i) => !i.disabled);
+  await new Promise((r) => setTimeout(r, 1500)); // 等播放列表信息补全
+  const all = [...found.values()];
+  const existing = library.findExisting(settings.dir, folder, all);
+  const items = all.filter((i) => i.recommended && !i.disabled && !existing[i.id]);
   const done = new Promise((resolve) => {
     if (!items.length) { resolve([]); return; }
     manager.on('update', (list) => {
       if (list.length === items.length && list.every((t) => ['done', 'error'].includes(t.status))) resolve(list);
     });
   });
-  for (const it of items) manager.add({ ...it, dir: out, segments: 'auto' });
+  for (const it of items) startTask(it, folder);
   const result = await done;
-  console.log(`SELFTEST ${JSON.stringify({ found: [...found.values()], result })}`);
+  await new Promise((r) => setTimeout(r, 300));
+  console.log(`SELFTEST ${JSON.stringify({ folder, found: all, existing, result })}`);
   app.quit();
 }
 

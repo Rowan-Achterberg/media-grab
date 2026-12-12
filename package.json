@@ -1,7 +1,7 @@
 {
   "name": "media-grab",
   "productName": "MediaGrab",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "MediaGrab 媒体下载器：识别网页中的音视频并多线程分段下载",
   "author": "MediaGrab",
   "license": "MIT",

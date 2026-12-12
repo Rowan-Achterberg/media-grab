@@ -23,7 +23,7 @@ input, textarea { user-select: text; }
 .tabs { flex: none; padding: 0 10px; -webkit-app-region: no-drag; }
 .ribbon {
   flex: none; margin: 2px 8px 0; padding: 6px 8px 4px; height: 96px;
-  display: flex; align-items: stretch; gap: 4px;
+  display: flex; align-items: stretch; gap: 4px; overflow-x: auto; overflow-y: hidden;
   background: var(--mg-surface); border: 1px solid var(--mg-stroke); border-radius: 8px;
   box-shadow: 0 1px 2px rgba(0,0,0,.05);
 }
@@ -46,9 +46,9 @@ input, textarea { user-select: text; }
 .big-btn.primary:hover:not(:disabled) { background: var(--colorBrandBackgroundHover); border-color: transparent; }
 .small-col { display: flex; flex-direction: column; gap: 0; }
 
-.setting { display: flex; flex-direction: column; gap: 2px; width: 400px; padding-top: 2px; }
+.setting { display: flex; flex-direction: column; gap: 2px; width: 340px; padding-top: 2px; }
 .setting-row { display: flex; align-items: center; gap: 10px; }
-.setting-row .lbl { width: 70px; font-size: 13px; font-weight: 600; flex: none; }
+.setting-row .lbl { width: 62px; font-size: 13px; font-weight: 600; flex: none; }
 .setting-row .val { width: 40px; font-variant-numeric: tabular-nums; font-weight: 600; color: var(--colorBrandForeground1); }
 .hint { font-size: 11.5px; line-height: 15px; color: var(--colorNeutralForeground3); height: 30px; overflow: hidden; }
 
@@ -57,7 +57,8 @@ input, textarea { user-select: text; }
 .address .url { flex: 1; min-width: 0; }
 .address .save { display: flex; align-items: center; gap: 6px; flex: none; }
 .address .save .lbl { font-size: 12px; color: var(--colorNeutralForeground2); }
-.address .path { width: 250px; }
+.address .path { width: 190px; }
+.address .folder { width: 210px; }
 
 /* ── 列表 ── */
 .content {
@@ -92,3 +93,16 @@ input, textarea { user-select: text; }
 .statusbar { flex: none; height: 28px; display: flex; align-items: center; gap: 16px; padding: 0 14px; font-size: 12px; color: var(--colorNeutralForeground2); }
 .statusbar .mid { flex: 1; display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .statusbar .right { display: flex; gap: 16px; font-variant-numeric: tabular-nums; }
+
+/* ── 层级 ── */
+.group-row { background: var(--mg-hover); }
+.group-name { display: flex; align-items: center; gap: 6px; min-width: 0; height: 32px; }
+.group-name .gname { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.group-name .gcount { font-size: 12px; flex: none; }
+.group-name svg { flex: none; }
+.twisty { appearance: none; border: 0; background: transparent; color: inherit; width: 22px; height: 22px; border-radius: 4px; padding: 0; flex: none; display: inline-flex; align-items: center; justify-content: center; cursor: default; }
+.twisty:hover { background: var(--colorNeutralBackground1Pressed); }
+.twisty:focus-visible { outline: 2px solid var(--colorStrokeFocus2); }
+/* 已下载过的条目变灰 */
+.row-existing .name-cell, .row-existing .c-type, .row-existing .c-q, .row-existing .c-size { opacity: .45; }
+.row-existing .c-type svg { color: inherit; }

@@ -191,3 +191,46 @@ test('推荐值', () => {
   assert.deepEqual([1, 30, 200, 2000, 8000].map((m) => advice.recommendSegments(m * MB)), [1, 4, 8, 16, 32]);
   assert.match(advice.threadHint(8), /推荐/);
 });
+
+const { pickLinks, goodLinkText } = require('../src/core/links');
+const library = require('../src/core/library');
+
+test('列表识别：挑出成组的条目链接，忽略导航和登录', () => {
+  const li = '/A/LI.item/UL.list';
+  const links = [
+    { href: 'https://x.com/about', text: '关于我们', sig: '/A/NAV', inChrome: true },
+    { href: 'https://x.com/lesson/1', text: '第一讲 运动学', sig: li, inChrome: false },
+    { href: 'https://x.com/lesson/2', text: '第二讲 动力学', sig: li, inChrome: false },
+    { href: 'https://x.com/chapter/4', text: '第四章 实验', sig: li, inChrome: false }, // 网址形态不同但同属一个列表
+    { href: 'https://x.com/login', text: '登录后观看', sig: li, inChrome: false },
+    { href: 'https://x.com/files/a.pdf', text: '讲义下载', sig: li, inChrome: false },
+    { href: 'https://x.com/help', text: '帮助', sig: '/A/P', inChrome: false },
+  ];
+  assert.deepEqual(pickLinks(links, 'https://x.com/').map((l) => l.href),
+    ['https://x.com/lesson/1', 'https://x.com/lesson/2', 'https://x.com/chapter/4']);
+  assert.deepEqual(pickLinks([links[0], links[6]], 'https://x.com/'), []);
+  assert.equal(goodLinkText('第一讲'), true);
+  assert.equal(goodLinkText('查看详情'), false);
+  assert.equal(goodLinkText('12:30'), false);
+});
+
+test('已下载识别：按下载记录和同名文件', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'mg-lib-'));
+  const root = library.rootDirFor(base, '公开课: 第一季');
+  assert.equal(path.basename(root), '公开课 第一季');
+  const sub = library.dirFor(base, '公开课: 第一季', ['第四章']);
+  fs.mkdirSync(sub, { recursive: true });
+  fs.writeFileSync(path.join(root, '第一讲.mp4'), 'x');
+  fs.writeFileSync(path.join(sub, '改过名字.mp4'), 'x');
+  fs.writeFileSync(path.join(root, '第三讲 1080p.mp4'), 'x');
+  library.recordDownload(root, 'cdn.x.com/v/41.mp4', path.join(sub, '改过名字.mp4'));
+  const found = library.findExisting(base, '公开课: 第一季', [
+    { id: 'a', key: 'cdn.x.com/v/1.mp4', name: '第一讲', ext: '.mp4', kind: 'file', subPath: [] },
+    { id: 'b', key: 'cdn.x.com/v/2.mp4', name: '第二讲', ext: '.mp4', kind: 'file', subPath: [] },
+    { id: 'c', key: 'cdn.x.com/v/41.mp4', name: '实验一', ext: '.mp4', kind: 'file', subPath: ['第四章'] }, // 文件被改名，靠记录识别
+    { id: 'd', key: 'cdn.x.com/v/3.m3u8', name: '第三讲 1080p', ext: '.ts', kind: 'hls', subPath: [] },   // HLS 存成了 mp4
+  ]);
+  assert.deepEqual(Object.keys(found).sort(), ['a', 'c', 'd']);
+  assert.deepEqual(library.findExisting(base, '不存在的文件夹', [{ id: 'a', name: '第一讲', ext: '.mp4' }]), {});
+  fs.rmSync(base, { recursive: true, force: true });
+});

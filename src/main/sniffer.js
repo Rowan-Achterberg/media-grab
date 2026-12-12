@@ -1,19 +1,24 @@
 'use strict';
-// 页面嗅探：在一个浏览窗口里打开链接，监听它发出的所有网络请求，
-// 把其中的音视频（直链文件和 HLS 流）识别出来。
+// 页面嗅探：在隐藏的浏览窗口里打开链接，监听它发出的网络请求，识别其中的音视频。
+// 列表页会自动跟进：找出页面上成组的条目链接，逐个打开子页面嗅探；
+// 子页面里没有音视频时，把它当作下一级列表再深入一层（层数可设置）。
 
 const { EventEmitter } = require('events');
 const { BrowserWindow } = require('electron');
 const path = require('path');
 const naming = require('../core/naming');
 const { parseM3U8, qualityLabel } = require('../core/hls');
+const { pickLinks, goodLinkText } = require('../core/links');
 
 const REFERER_HEADER = 'x-mg-referer';
 const IGNORE_EXT = new Set(['.ts', '.m4s', '.m4f', '.mpd', '.vtt', '.srt', '.key']);
 const MEDIA_EXT_RE = /\.(mp4|m4v|webm|mov|flv|mkv|mp3|m4a|aac|wav|flac|ogg|opus|m3u8)$/i;
 const MIN_BYTES = 48 * 1024;      // 更小的多半是提示音
-const SETTLE_MS = 6000;           // 自动模式：这么久没有新发现就结束
-const MAX_MS = 40000;
+
+const ROOT = { settle: 5000, afterFound: 3000, max: 40000 };
+const SUB = { settle: 3500, afterFound: 2000, max: 20000 };
+const CONCURRENCY = 3;            // 同时打开的子页面数
+const MAX_PAGES = 120;            // 一次分析最多打开的页面总数
 
 const DOM_SCAN = `(() => {
   const media = [];
@@ -28,6 +33,33 @@ const DOM_SCAN = `(() => {
   });
   const og = document.querySelector('meta[property="og:title"]');
   return { title: (og && og.content) || document.title || '', media };
+})()`;
+
+// 收集页面上的站内链接，连同它在页面结构里的“签名”，供主进程判断哪些是列表条目
+const LINK_SCAN = `(() => {
+  const here = location.href.split('#')[0];
+  const site = location.hostname.split('.').slice(-2).join('.');
+  const map = new Map();
+  for (const a of document.querySelectorAll('a[href]')) {
+    let u; try { u = new URL(a.href, location.href); } catch (e) { continue; }
+    if (!/^https?:$/.test(u.protocol)) continue;
+    u.hash = '';
+    const href = u.href;
+    if (href === here || !u.hostname.endsWith(site)) continue;
+    const inChrome = Boolean(a.closest('nav, header, footer, aside, [role=navigation], [role=banner], [role=contentinfo], .nav, .navbar, .menu, .footer, .header, .breadcrumb, .pagination, .pager, .sidebar'));
+    const img = a.querySelector('img');
+    const text = (a.getAttribute('title') || a.innerText || (img && img.alt) || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+    let sig = ''; let el = a;
+    for (let i = 0; i < 4 && el && el !== document.body; i += 1) {
+      const cls = typeof el.className === 'string' ? el.className.trim().split(/\\s+/).slice(0, 2).join('.') : '';
+      sig += '/' + el.tagName + (cls ? '.' + cls : '');
+      el = el.parentElement;
+    }
+    const old = map.get(href);
+    if (!old) map.set(href, { href, text, sig, inChrome });
+    else if (text.length > old.text.length) { old.text = text; }
+  }
+  return [...map.values()];
 })()`;
 
 function header(headers, name) {
@@ -52,18 +84,26 @@ function classify(url, contentType) {
   return null;
 }
 
+const urlKey = (url) => { try { const u = new URL(url); return u.host + u.pathname; } catch { return url; } };
+const pageKey = (url) => { try { const u = new URL(url); u.hash = ''; return u.href.replace(/\/$/, ''); } catch { return url; } };
+
 class Sniffer extends EventEmitter {
   constructor(ses) {
     super();
     this.ses = ses;
-    this.win = null;
-    this.items = new Map();     // key -> item
-    this.suppressed = new Set();// 属于某个主播放列表的子播放列表，不单独列出
-    this.referers = new Map();  // requestId -> referer
-    this.pageTitle = '';
-    this.counter = 0;
+    this.items = new Map();      // urlKey -> item
+    this.suppressed = new Set(); // 属于某个主播放列表的子播放列表，不单独列出
+    this.referers = new Map();   // requestId -> referer
+    this.byWc = new Map();       // webContentsId -> page
+    this.pages = [];
+    this.queue = [];
+    this.visited = new Set();
+    this.active = 0;
+    this.donePages = 0;
+    this.counter = 0;            // 不清零：条目 id 在整个运行期间唯一
+    this.pageSeq = 0;
     this.running = false;
-    this._timers = [];
+    this.runId = 0;
     this._hook();
   }
 
@@ -88,8 +128,9 @@ class Sniffer extends EventEmitter {
   }
 
   _onResponse(d) {
-    if (!this.running || !this.win || this.win.isDestroyed()) return;
-    if (d.webContentsId !== this.win.webContents.id) return;
+    if (!this.running) return;
+    const page = this.byWc.get(d.webContentsId);
+    if (!page || page.closed) return;
     if (d.statusCode < 200 || d.statusCode >= 300) return;
     const ct = header(d.responseHeaders, 'content-type');
     const kind = classify(d.url, ct);
@@ -99,52 +140,94 @@ class Sniffer extends EventEmitter {
     if (cr) size = Number(cr[1]);
     else if (d.statusCode === 200) size = Number(header(d.responseHeaders, 'content-length')) || 0;
     if (kind === 'file' && size && size < MIN_BYTES) return;
-    this._add({
+    this._add(page, {
       url: d.url, kind, contentType: ct, size,
-      referer: this.referers.get(d.id) || this.win.webContents.getURL(),
+      referer: this.referers.get(d.id) || page.url,
       disposition: header(d.responseHeaders, 'content-disposition'),
     });
   }
 
-  _key(url) {
-    try { const u = new URL(url); return u.host + u.pathname; } catch { return url; }
-  }
+  // ───────────────────────── 条目 ─────────────────────────
 
-  _add(raw, { needProbe = false } = {}) {
-    const key = this._key(raw.url);
+  _add(page, raw, { needProbe = false } = {}) {
+    const key = urlKey(raw.url);
     if (this.suppressed.has(key)) return;
     const old = this.items.get(key);
-    if (old) {
-      if (!old.size && raw.size) { old.size = raw.size; this.emit('item', this._public(old)); }
+    if (old) { // 同一个资源在多个页面出现时，归第一个发现它的页面
+      if (!old.size && raw.size) { old.size = raw.size; this._emitItem(old); }
       return;
     }
     const mediaType = naming.mediaTypeOf(raw);
     const item = {
-      id: `m${(this.counter += 1)}`, key, ...raw, mediaType,
+      id: `m${(this.counter += 1)}`, key, ...raw, mediaType, page,
       ext: naming.extFor(raw), quality: '', duration: 0, note: '', disabled: false,
-      index: [...this.items.values()].filter((x) => x.mediaType === mediaType).length + 1,
+      recommended: page.depth === 0, // 起始页上的默认全选；子页面等分析完再挑一个主资源
     };
     this.items.set(key, item);
-    this._name(item);
-    this._lastFound = Date.now();
-    this.emit('item', this._public(item));
+    page.items.push(item);
+    page.lastFound = Date.now();
+    this._namePage(page);
+    item.announced = true;
+    this._emitItem(item);
     if (item.kind === 'hls') this._enrichHls(item);
     else if (needProbe) this._probe(item);
   }
 
-  _name(item) {
-    item.name = naming.suggestName({
-      url: item.url, pageTitle: this.pageTitle, disposition: item.disposition,
-      index: item.index, quality: item.quality,
-    });
+  /**
+   * 给一个页面上的全部条目命名。名字只取决于内容（页面名 + 清晰度），与发现的先后无关，
+   * 这样重复分析同一个页面会得到相同的名字，才能认出哪些已经下载过。
+   * 同页同名的（少见）按资源地址排序后加序号。
+   */
+  _namePage(page) {
+    const pageTitle = this._pageName(page);
+    const groups = new Map();
+    for (const item of page.items) {
+      item.baseName = naming.suggestName({ url: item.url, pageTitle, disposition: item.disposition, index: 1, quality: item.quality });
+      const k = `${item.baseName}|${item.kind === 'hls' ? '.mp4' : item.ext}`.toLowerCase();
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(item);
+    }
+    for (const list of groups.values()) {
+      list.sort((x, y) => (x.key < y.key ? -1 : 1));
+      list.forEach((item, i) => {
+        const name = i === 0 ? item.baseName : `${item.baseName} ${String(i + 1).padStart(2, '0')}`;
+        if (name !== item.name) { item.name = name; if (item.announced) this._emitItem(item); }
+      });
+    }
+  }
+
+  /** 页面的显示名：子页面优先用列表里的链接文字（通常就是条目标题），否则用页面自己的标题 */
+  _pageName(page) {
+    const own = naming.cleanTitle(page.title);
+    if (page.depth === 0) return own;
+    const rootName = naming.cleanTitle(this.pages[0] ? this.pages[0].title : '');
+    if (goodLinkText(page.linkText)) return naming.sanitize(page.linkText);
+    if (own && own !== rootName) return own;
+    return naming.sanitize(page.linkText) || own || naming.meaningfulBase(page.url) || `页面 ${page.seq}`;
   }
 
   _public(i) {
+    const chain = [];
+    for (let x = i.page; x && x.depth > 0; x = x.parent) chain.unshift({ seq: x.seq, name: this._pageName(x) });
     return {
-      id: i.id, url: i.url, kind: i.kind, mediaType: i.mediaType, ext: i.ext, name: i.name,
+      id: i.id, url: i.url, key: i.key, kind: i.kind, mediaType: i.mediaType, ext: i.ext, name: i.name,
       size: i.size, sizeEstimated: Boolean(i.sizeEstimated), quality: i.quality, duration: i.duration,
-      referer: i.referer, note: i.note, disabled: i.disabled,
+      referer: i.referer, note: i.note, disabled: i.disabled, recommended: i.recommended && !i.disabled,
+      order: Number(i.id.slice(1)),
+      path: chain,                                      // 从起始页到所在页面的各级页面
+      subPath: chain.slice(0, -1).map((p) => p.name),   // 中间各级页面，用作子文件夹
     };
+  }
+
+  _emitItem(item) { this.emit('item', this._public(item)); }
+
+  _remove(item) {
+    if (!this.items.delete(item.key)) return;
+    const list = item.page.items;
+    const i = list.indexOf(item);
+    if (i >= 0) list.splice(i, 1);
+    this.emit('remove', item.id);
+    this._namePage(item.page);
   }
 
   _fetch(url, referer, extra = {}) {
@@ -161,7 +244,8 @@ class Sniffer extends EventEmitter {
       if (!res.ok || /text\/html/i.test(ct)) { this._remove(item); return; }
       item.size = size;
       if (ct) { item.contentType = ct; item.ext = naming.extFor(item); item.mediaType = naming.mediaTypeOf(item); }
-      this.emit('item', this._public(item));
+      this._namePage(item.page);
+      this._emitItem(item);
     } catch { /* 探测失败就保留为未知大小 */ }
   }
 
@@ -174,7 +258,7 @@ class Sniffer extends EventEmitter {
         const top = pl.variants[0];
         if (!top) throw new Error('没有可用的清晰度');
         for (const v of pl.variants) {
-          const k = this._key(v.url);
+          const k = urlKey(v.url);
           this.suppressed.add(k);
           const dup = this.items.get(k);
           if (dup) this._remove(dup);
@@ -191,107 +275,233 @@ class Sniffer extends EventEmitter {
       if (pl.unsupported) { item.note = pl.unsupported; item.disabled = true; }
       else if (pl.live) { item.note = '直播流，无法作为文件下载'; item.disabled = true; }
       else if (!pl.segments.length) { this._remove(item); return; }
-      this._name(item);
-      this.emit('item', this._public(item));
+      this._namePage(item.page);
+      this._emitItem(item);
     } catch {
       item.note = '无法读取播放列表';
       item.disabled = true;
-      this.emit('item', this._public(item));
+      this._emitItem(item);
     }
   }
 
-  _remove(item) {
-    if (this.items.delete(item.key)) this.emit('remove', item.id);
-  }
+  // ───────────────────────── 页面 ─────────────────────────
 
-  async _scanDom() {
-    if (!this.running || !this.win || this.win.isDestroyed()) return;
-    const wc = this.win.webContents;
+  async _scan(page) {
+    if (page.closed || !page.win || page.win.isDestroyed()) return;
+    const wc = page.win.webContents;
     let frames = [];
     try { frames = wc.mainFrame.framesInSubtree; } catch { return; }
     for (const frame of frames) {
       try {
         const r = await frame.executeJavaScript(DOM_SCAN, true);
-        if (frame === wc.mainFrame && r.title && r.title !== this.pageTitle) this._setTitle(r.title);
+        if (page.closed) return;
+        if (frame === wc.mainFrame && r.title && r.title !== page.title) this._setTitle(page, r.title);
         for (const url of r.media || []) {
           const kind = classify(url, '');
-          if (kind) this._add({ url, kind, contentType: '', size: 0, referer: frame.url, disposition: '' }, { needProbe: kind === 'file' });
+          if (kind) this._add(page, { url, kind, contentType: '', size: 0, referer: frame.url, disposition: '' }, { needProbe: kind === 'file' });
         }
       } catch { /* 跨域或已销毁的 frame */ }
     }
   }
 
-  _setTitle(title) {
-    this.pageTitle = title;
-    for (const item of this.items.values()) { this._name(item); this.emit('item', this._public(item)); }
-    this._state();
+  _setTitle(page, title) {
+    page.title = title;
+    // 标题会影响本页以及（作为上级时）下级页面的命名和分组
+    for (const p of this.pages) this._namePage(p);
+    for (const item of this.items.values()) this._emitItem(item);
+    if (page.depth === 0) this._state();
+  }
+
+  /** 给子页面挑出默认勾选的资源：每种类型（视频/音频）只选最大的一个，避免同一内容的多个版本都被下载 */
+  _recommend(page) {
+    if (page.depth === 0) return;
+    for (const type of ['video', 'audio']) {
+      const list = page.items.filter((x) => x.mediaType === type && !x.disabled);
+      if (!list.length) continue;
+      const best = list.reduce((a, b) => ((b.size || 0) > (a.size || 0) ? b : a));
+      best.recommended = true;
+      this._emitItem(best);
+    }
+  }
+
+  /** 打开一个页面并等它安静下来。返回页面上的链接（供继续深入）。 */
+  _visit(page, visible) {
+    const runId = this.runId;
+    const t = page.depth === 0 ? ROOT : SUB;
+    return new Promise((resolve) => {
+      const win = new BrowserWindow({
+        width: 1180, height: 780, show: visible, autoHideMenuBar: true,
+        title: 'MediaGrab 浏览窗口 — 登录或点击播放，完成后关闭本窗口',
+        webPreferences: { session: this.ses, sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
+      });
+      page.win = win;
+      const wc = win.webContents;
+      const wcId = wc.id;
+      this.byWc.set(wcId, page);
+      wc.setAudioMuted(true);
+      wc.setWindowOpenHandler(({ url: u }) => { if (visible && /^https?:/.test(u)) wc.loadURL(u); return { action: 'deny' }; });
+      wc.on('page-title-updated', (e, title) => { if (visible) e.preventDefault(); if (!page.title) this._setTitle(page, title); });
+      wc.on('did-finish-load', () => this._scan(page));
+      if (!visible) wc.on('will-prevent-unload', (e) => e.preventDefault());
+
+      const started = Date.now();
+      let loaded = false;
+      let finished = false;
+      let timer = null;
+      const finish = async () => {
+        if (finished) return;
+        finished = true;
+        clearInterval(timer);
+        let links = [];
+        if (this.running && this.runId === runId && !win.isDestroyed()) {
+          await this._scan(page);
+          try { links = await wc.mainFrame.executeJavaScript(LINK_SCAN, true); } catch { links = []; }
+        }
+        page.closed = true;
+        this.byWc.delete(wcId);
+        page.win = null;
+        if (!win.isDestroyed()) win.destroy();
+        resolve(links);
+      };
+      timer = setInterval(() => {
+        if (!this.running || this.runId !== runId) { finish(); return; }
+        this._scan(page);
+        if (visible) return; // 手动浏览：一直等到用户关闭窗口
+        const now = Date.now();
+        const idle = now - Math.max(page.lastFound || 0, page.loadedAt || 0);
+        if (now - started > t.max) finish();
+        else if (loaded && (page.items.length ? idle > t.afterFound : idle > t.settle)) finish();
+      }, 700);
+      win.on('closed', () => {
+        if (finished) return;
+        finished = true;
+        clearInterval(timer);
+        page.closed = true;
+        this.byWc.delete(wcId);
+        page.win = null;
+        resolve([]);
+      });
+
+      wc.loadURL(page.url).catch((e) => {
+        // 链接本身就是媒体文件时会被当作下载而“加载失败”，此时已经嗅探到了，不算错
+        if (page.depth === 0 && !page.items.length && !/ERR_ABORTED/.test(String(e))) {
+          page.error = String(e.message || e).replace(/^.*?ERR_/, 'ERR_').split(/[\s(]/)[0];
+        }
+      }).finally(() => { loaded = true; page.loadedAt = Date.now(); });
+    });
+  }
+
+  _newPage(url, depth, parent, linkText) {
+    const page = {
+      seq: (this.pageSeq += 1), url, depth, parent: parent || null, linkText: linkText || '',
+      title: '', items: [], closed: false, win: null, lastFound: 0, loadedAt: 0, error: '',
+    };
+    this.pages.push(page);
+    return page;
+  }
+
+  _enqueue(parent, links) {
+    for (const l of links) {
+      const key = pageKey(l.href);
+      if (this.visited.has(key) || this.pages.length >= MAX_PAGES) continue;
+      this.visited.add(key);
+      this.queue.push(this._newPage(l.href, parent.depth + 1, parent, l.text));
+    }
+  }
+
+  _pump() {
+    if (!this.running) return;
+    while (this.active < CONCURRENCY && this.queue.length) {
+      const page = this.queue.shift();
+      const runId = this.runId;
+      this.active += 1;
+      this._visit(page, false).then((links) => {
+        if (this.runId !== runId || !this.running) return;
+        this.active -= 1;
+        this.donePages += 1;
+        this._recommend(page);
+        // 页面逻辑：有音视频的是内容页，到此为止；没有的当作下一级列表，继续深入
+        if (!page.items.length && page.depth < this.maxDepth) this._enqueue(page, pickLinks(links, page.url));
+        this._state();
+        if (!this.queue.length && this.active === 0) this._finish();
+        else this._pump();
+      });
+    }
   }
 
   _state(message) {
-    this.emit('state', { running: this.running, title: this.pageTitle, visible: this.visible, message: message || '' });
+    const root = this.pages[0];
+    const total = Math.max(0, this.pages.length - 1);
+    let msg = message || '';
+    if (!msg && this.running) {
+      if (this.visible) msg = '请在浏览窗口中登录或点击播放，完成后关闭该窗口';
+      else if (total > 0) msg = `正在分析子页面 ${Math.min(this.donePages, total)} / ${total}…`;
+      else msg = '正在识别音视频…';
+    }
+    this.emit('state', {
+      running: this.running, visible: Boolean(this.visible), message: msg,
+      title: root ? root.title : '',
+      folder: root ? (naming.cleanTitle(root.title) || hostOf(root.url)) : '',
+      pages: total, pagesDone: this.donePages,
+    });
   }
 
-  /** 开始分析。visible=true 时显示浏览窗口，供登录或手动点播放，直到用户关闭它 */
-  async start(url, { visible = false } = {}) {
+  /**
+   * 开始分析。
+   * visible=true：显示浏览窗口，供登录或手动点播放，直到用户关闭它（不自动跟进链接）。
+   * depth：自动跟进的层数，0 表示只分析当前页面。
+   */
+  async start(url, { visible = false, depth = 2 } = {}) {
     this.stop();
+    this.runId += 1;
+    const runId = this.runId;
     this.items.clear();
     this.suppressed.clear();
     this.referers.clear();
-    this.pageTitle = '';
-    this.visible = visible; // 计数器不清零：条目 id 在整个运行期间唯一
+    this.byWc.clear();
+    this.pages = [];
+    this.queue = [];
+    this.visited = new Set([pageKey(url)]);
+    this.active = 0;
+    this.donePages = 0;
+    this.pageSeq = 0;
+    this.visible = visible;
+    this.maxDepth = visible ? 0 : Math.max(0, Math.min(3, Number(depth) || 0));
     this.running = true;
-    this._lastFound = Date.now();
 
-    const win = new BrowserWindow({
-      width: 1180, height: 780, show: visible, autoHideMenuBar: true,
-      title: 'MediaGrab 浏览窗口 — 登录或点击播放，完成后关闭本窗口',
-      webPreferences: { session: this.ses, sandbox: true, contextIsolation: true, nodeIntegration: false },
-    });
-    this.win = win;
-    const wc = win.webContents;
-    wc.setAudioMuted(true);
-    wc.setWindowOpenHandler(({ url: u }) => { if (/^https?:/.test(u)) wc.loadURL(u); return { action: 'deny' }; });
-    wc.on('page-title-updated', (e, title) => { if (visible) e.preventDefault(); if (!this.pageTitle) this._setTitle(title); });
-    wc.on('did-finish-load', () => this._scanDom());
-    win.on('closed', () => { if (this.win === win) { this.win = null; this._finish(); } });
-
+    const root = this._newPage(url, 0, null, '');
     this._state('正在打开页面…');
-    const started = Date.now();
-    this._timers.push(setInterval(() => {
-      this._scanDom();
-      if (visible) return;
-      const idle = Date.now() - this._lastFound;
-      if (Date.now() - started > MAX_MS || (this._loaded && idle > SETTLE_MS)) this.stop();
-    }, 1500));
-
-    try {
-      await wc.loadURL(url);
-    } catch (e) {
-      // 页面主体是媒体文件本身时会被当作下载而“加载失败”，此时已经嗅探到了，不算错
-      if (this.running && !this.items.size && !/ERR_ABORTED/.test(String(e))) {
-        this._state(`页面打不开：${String(e.message || e).replace(/^.*?ERR_/, 'ERR_').split(' ')[0]}`);
-      }
-    }
-    this._loaded = true;
-    this._lastFound = Date.now();
-    if (this.running) this._state(visible ? '请在浏览窗口中登录或点击播放，完成后关闭该窗口' : '正在识别音视频…');
+    const links = await this._visit(root, visible);
+    if (this.runId !== runId || !this.running) return;
+    if (root.error && !root.items.length) { this._finish(`页面打不开：${root.error}`); return; }
+    if (this.maxDepth > 0) this._enqueue(root, pickLinks(links, root.url));
+    if (!this.queue.length) { this._finish(); return; }
+    this._state();
+    this._pump();
   }
 
   stop() {
-    const win = this.win;
-    this.win = null;
-    if (win && !win.isDestroyed()) win.destroy();
+    if (!this.running) return;
     this._finish();
   }
 
-  _finish() {
-    this._timers.forEach(clearInterval);
-    this._timers = [];
-    this._loaded = false;
+  _finish(message) {
     if (!this.running) return;
     this.running = false;
-    this._state(this.items.size ? '' : '没有在这个页面发现可下载的音视频。如果需要登录或手动点击播放，请使用“手动浏览”。');
+    this.queue = [];
+    for (const page of this.pages) {
+      if (page.win && !page.win.isDestroyed()) page.win.destroy();
+    }
+    let msg = message || '';
+    if (!msg && !this.items.size) {
+      msg = '没有发现可下载的音视频。如果页面需要登录或手动点击播放，请使用“手动浏览”。';
+    }
+    this._state(msg);
   }
 }
 
-module.exports = { Sniffer, REFERER_HEADER };
+function hostOf(url) {
+  try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return '下载'; }
+}
+
+module.exports = { Sniffer, REFERER_HEADER, urlKey };
