@@ -35,7 +35,7 @@ export function mockApi() {
       return { ok: true };
     },
     stopSniff: async () => {}, download: async () => ({ ok: true }), cancel: async () => {}, cancelAll: async () => {},
-    openDir: async () => {}, showItem: async () => {},
+    openDir: async () => {}, showItem: async () => {}, newWindow: async () => {}, onSettings: on('theme'),
     onItem: on('item'), onRemove: on('remove'), onState: on('state'), onDownloads: on('dl'), onTheme: on('theme'),
   };
 }

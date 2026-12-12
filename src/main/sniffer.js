@@ -114,13 +114,42 @@ function classify(url, contentType) {
 const urlKey = (url) => { try { const u = new URL(url); return u.host + u.pathname; } catch { return url; } };
 const pageKey = (url) => { try { const u = new URL(url); u.hash = ''; return u.href.replace(/\/$/, ''); } catch { return url; } };
 
+// 多个窗口各有一个 Sniffer，但共用同一个浏览会话；一个会话的网络监听只能装一次，
+// 所以监听装在模块级，再按“请求来自哪个页面”分发给对应的 Sniffer。
+const owners = new Map();   // webContentsId -> Sniffer
+const referers = new Map(); // requestId -> referer
+const hooked = new WeakSet();
+
+function installHooks(ses) {
+  if (hooked.has(ses)) return;
+  hooked.add(ses);
+  const wr = ses.webRequest;
+  wr.onBeforeSendHeaders((details, cb) => {
+    const h = details.requestHeaders;
+    // 下载内核通过这个自定义头传 Referer（fetch 不允许直接设置 Referer）
+    for (const k of Object.keys(h)) {
+      if (k.toLowerCase() === REFERER_HEADER) { h.Referer = h[k]; delete h[k]; }
+    }
+    if (owners.has(details.webContentsId)) {
+      referers.set(details.id, header(h, 'referer'));
+      if (referers.size > 8000) referers.delete(referers.keys().next().value);
+    }
+    cb({ requestHeaders: h });
+  });
+  wr.onHeadersReceived((details, cb) => {
+    cb({});
+    const sniffer = owners.get(details.webContentsId);
+    if (!sniffer) return;
+    try { sniffer._onResponse(details); } catch { /* 单个请求出错不影响其它 */ }
+  });
+}
+
 class Sniffer extends EventEmitter {
   constructor(ses) {
     super();
     this.ses = ses;
     this.items = new Map();      // urlKey -> item
     this.suppressed = new Set(); // 属于某个主播放列表的子播放列表，不单独列出
-    this.referers = new Map();   // requestId -> referer
     this.byWc = new Map();       // webContentsId -> page
     this.pages = [];
     this.queue = [];
@@ -131,27 +160,7 @@ class Sniffer extends EventEmitter {
     this.pageSeq = 0;
     this.running = false;
     this.runId = 0;
-    this._hook();
-  }
-
-  _hook() {
-    const wr = this.ses.webRequest;
-    wr.onBeforeSendHeaders((details, cb) => {
-      const h = details.requestHeaders;
-      // 下载内核通过这个自定义头传 Referer（fetch 不允许直接设置 Referer）
-      for (const k of Object.keys(h)) {
-        if (k.toLowerCase() === REFERER_HEADER) { h.Referer = h[k]; delete h[k]; }
-      }
-      if (this.running) {
-        this.referers.set(details.id, header(h, 'referer'));
-        if (this.referers.size > 4000) this.referers.delete(this.referers.keys().next().value);
-      }
-      cb({ requestHeaders: h });
-    });
-    wr.onHeadersReceived((details, cb) => {
-      cb({});
-      try { this._onResponse(details); } catch { /* 单个请求出错不影响其它 */ }
-    });
+    installHooks(ses);
   }
 
   _onResponse(d) {
@@ -169,7 +178,7 @@ class Sniffer extends EventEmitter {
     if (kind === 'file' && size && size < MIN_BYTES) return;
     this._add(page, {
       url: d.url, kind, contentType: ct, size,
-      referer: this.referers.get(d.id) || page.url,
+      referer: referers.get(d.id) || page.url,
       disposition: header(d.responseHeaders, 'content-disposition'),
     });
   }
@@ -368,6 +377,7 @@ class Sniffer extends EventEmitter {
       const wc = win.webContents;
       const wcId = wc.id;
       this.byWc.set(wcId, page);
+      owners.set(wcId, this);
       wc.setAudioMuted(true);
       wc.setWindowOpenHandler(({ url: u }) => { if (visible && /^https?:/.test(u)) wc.loadURL(u); return { action: 'deny' }; });
       wc.on('page-title-updated', (e, title) => { if (visible) e.preventDefault(); if (!page.title) this._setTitle(page, title); });
@@ -393,7 +403,7 @@ class Sniffer extends EventEmitter {
           try { links = await wc.mainFrame.executeJavaScript(LINK_SCAN, true); } catch { links = []; }
         }
         page.closed = true;
-        this.byWc.delete(wcId);
+        this.byWc.delete(wcId); owners.delete(wcId);
         page.win = null;
         if (!win.isDestroyed()) win.destroy();
         resolve(links);
@@ -412,7 +422,7 @@ class Sniffer extends EventEmitter {
         finished = true;
         clearInterval(timer);
         page.closed = true;
-        this.byWc.delete(wcId);
+        this.byWc.delete(wcId); owners.delete(wcId);
         page.win = null;
         resolve([]);
       });
@@ -493,7 +503,7 @@ class Sniffer extends EventEmitter {
     const runId = this.runId;
     this.items.clear();
     this.suppressed.clear();
-    this.referers.clear();
+    for (const id of this.byWc.keys()) owners.delete(id);
     this.byWc.clear();
     this.pages = [];
     this.queue = [];

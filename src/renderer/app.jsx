@@ -11,7 +11,7 @@ import {
   Globe20Regular, Video20Regular, MusicNote220Regular, Dismiss16Regular, ArrowClockwise16Regular,
   CheckmarkCircle16Filled, CheckmarkCircle16Regular, ErrorCircle16Filled, Warning16Filled, FolderOpen16Regular,
   ArrowDownload24Filled, DismissCircle24Regular, ChevronDown16Regular, ChevronRight16Regular,
-  Folder20Regular, Folder16Regular,
+  Folder20Regular, Folder16Regular, WindowNew24Regular,
 } from '@fluentui/react-icons';
 import advice from '../core/advice';
 import { mockApi } from './mock';
@@ -174,6 +174,7 @@ function App() {
       }),
       api.onDownloads((list) => setTasks(Object.fromEntries(list.map((t) => [t.id, t])))),
       api.onTheme(setDark),
+      api.onSettings && api.onSettings((st) => setSettings((old) => ({ ...old, ...st }))),
     ];
     return () => offs.forEach((off) => off && off());
   }, []);
@@ -357,6 +358,12 @@ function App() {
             <div className="ribbon-sep" />
             <Group label="文件">
               <BigBtn icon={<FolderOpen24Regular />} label="打开文件夹" onClick={() => api.openDir(folder)} />
+            </Group>
+            <div className="ribbon-sep" />
+            <Group label="窗口">
+              <Tooltip content="再开一个窗口，同时分析和下载另一个页面；各窗口互不影响，登录状态共享" relationship="description">
+                <BigBtn icon={<WindowNew24Regular />} label="新建窗口" onClick={() => api.newWindow()} />
+              </Tooltip>
             </Group>
           </div>
         ) : (

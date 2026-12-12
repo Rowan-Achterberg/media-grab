@@ -25,4 +25,6 @@ contextBridge.exposeInMainWorld('api', {
   onState: on('sniff:state'),
   onDownloads: on('dl:update'),
   onTheme: on('theme'),
+  onSettings: on('settings'),
+  newWindow: () => ipcRenderer.invoke('window:new'),
 });
