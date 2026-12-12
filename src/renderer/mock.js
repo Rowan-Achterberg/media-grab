@@ -21,7 +21,7 @@ export function mockApi() {
   ];
   const q = new URLSearchParams(location.search);
   return {
-    getSettings: async () => ({ dir: 'D:\\Videos', threads: 8, segments: 'auto', depth: 2, dark: q.has('dark') }),
+    getSettings: async () => ({ dir: 'D:\\Videos', threads: 8, segments: 'auto', depth: 2, maxPages: 500, dark: q.has('dark') }),
     setSettings: async () => ({}),
     pickDir: async () => null,
     findExisting: async () => ({ m1: 'D:\\Videos\\机器人公开课\\第一讲 运动学基础.mp4', m2: 'D:\\Videos\\机器人公开课\\第二讲 动力学.mp4' }),

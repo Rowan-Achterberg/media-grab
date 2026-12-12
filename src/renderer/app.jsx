@@ -131,7 +131,7 @@ function App() {
   const [dark, setDark] = useState(false);
   const [tab, setTab] = useState('home');
   const [url, setUrl] = useState('');
-  const [settings, setSettings] = useState({ dir: '', threads: 8, segments: 'auto', depth: 2 });
+  const [settings, setSettings] = useState({ dir: '', threads: 8, segments: 'auto', depth: 2, maxPages: 500 });
   const [items, setItems] = useState([]);
   const [selected, setSelected] = useState(() => new Set());
   const [collapsed, setCollapsed] = useState(() => new Set());
@@ -140,6 +140,7 @@ function App() {
   const [folder, setFolder] = useState('');
   const [sniff, setSniff] = useState({ running: false, title: '', message: '' });
   const [error, setError] = useState('');
+  const [hintFor, setHintFor] = useState('depth');
   const edited = useRef(new Set());       // 用户改过名字的条目
   const autoPicked = useRef(new Set());   // 已经自动勾选过的条目（只自动勾一次）
   const folderEdited = useRef(false);
@@ -361,19 +362,26 @@ function App() {
         ) : (
           <div className="ribbon" role="toolbar" aria-label="设置">
             <Group label="页面分析">
-              <div className="setting">
+              <div className="setting wide">
                 <div className="setting-row">
                   <span className="lbl">跟进层数</span>
-                  <Dropdown size="small" style={{ minWidth: 130 }} aria-label="跟进层数"
+                  <Dropdown size="small" style={{ minWidth: 118 }} aria-label="跟进层数"
                     value={depthLabel(settings.depth)} selectedOptions={[String(settings.depth)]}
-                    onOptionSelect={(e, d) => update({ depth: Number(d.optionValue) })}>
+                    onOptionSelect={(e, d) => { setHintFor('depth'); update({ depth: Number(d.optionValue) }); }}>
                     {advice.DEPTH_CHOICES.map((n) => (
                       <Option key={n} value={String(n)} text={depthLabel(n)}>{depthLabel(n)}{n === advice.RECOMMENDED_DEPTH ? '（推荐）' : ''}</Option>
                     ))}
                   </Dropdown>
-                  <Button size="small" disabled={settings.depth === advice.RECOMMENDED_DEPTH} onClick={() => update({ depth: advice.RECOMMENDED_DEPTH })}>推荐值</Button>
+                  <span className="lbl">最多页面</span>
+                  <Dropdown size="small" style={{ minWidth: 100 }} aria-label="最多页面"
+                    value={`${settings.maxPages} 页`} selectedOptions={[String(settings.maxPages)]}
+                    onOptionSelect={(e, d) => { setHintFor('pages'); update({ maxPages: Number(d.optionValue) }); }}>
+                    {advice.MAX_PAGES_CHOICES.map((n) => (
+                      <Option key={n} value={String(n)} text={`${n} 页`}>{n} 页{n === advice.RECOMMENDED_MAX_PAGES ? '（推荐）' : ''}</Option>
+                    ))}
+                  </Dropdown>
                 </div>
-                <div className="hint">{advice.depthHint(settings.depth)}</div>
+                <div className="hint">{hintFor === 'pages' ? advice.maxPagesHint(settings.maxPages) : advice.depthHint(settings.depth)}</div>
               </div>
             </Group>
             <div className="ribbon-sep" />

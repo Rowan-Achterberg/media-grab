@@ -43,7 +43,7 @@ function groupKey(l) {
  * @param {Array<{href,text,sig,inChrome}>} links 页面上的站内链接（按文档顺序）
  * @returns {Array<{href,text}>} 被认定为列表条目的链接，保持页面上的顺序
  */
-function pickLinks(links, baseUrl, { max = 60 } = {}) {
+function pickLinks(links, baseUrl, { max = Infinity } = {}) {
   const groups = new Map();
   for (const l of links || []) {
     if (!l || !l.href || l.inChrome) continue;

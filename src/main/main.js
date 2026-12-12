@@ -18,7 +18,7 @@ const taskMeta = new Map(); // 任务 id -> { rootDir, key }，用于下载完�
 const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
 
 function loadSettings() {
-  const def = { dir: app.getPath('downloads'), threads: 8, segments: 'auto', depth: 2 };
+  const def = { dir: app.getPath('downloads'), threads: 8, segments: 'auto', depth: 2, maxPages: 500 };
   try { return { ...def, ...JSON.parse(fs.readFileSync(settingsFile(), 'utf8')) }; } catch { return def; }
 }
 
@@ -130,7 +130,7 @@ function setup() {
     let u = String(url || '').trim();
     if (u && !/^https?:\/\//i.test(u)) u = `https://${u}`;
     try { new URL(u); } catch { return { error: '请输入有效的网页链接' }; }
-    sniffer.start(u, { visible: Boolean(visible), depth: settings.depth });
+    sniffer.start(u, { visible: Boolean(visible), depth: settings.depth, maxPages: settings.maxPages });
     return { ok: true };
   });
   ipcMain.handle('sniff:stop', () => sniffer.stop());
@@ -154,11 +154,12 @@ async function selfTest(url) {
   settings.dir = process.env.MG_SELFTEST_DIR || app.getPath('temp');
   const found = new Map();
   let folder = '';
+  let lastMessage = '';
   sniffer.on('item', (i) => found.set(i.id, i));
   sniffer.on('remove', (id) => found.delete(id));
   await new Promise((resolve) => {
-    sniffer.on('state', (st) => { folder = st.folder || folder; if (!st.running) resolve(); });
-    sniffer.start(url, { visible: false, depth: Number(process.env.MG_SELFTEST_DEPTH || 2) });
+    sniffer.on('state', (st) => { folder = st.folder || folder; lastMessage = st.message; if (!st.running) resolve(); });
+    sniffer.start(url, { visible: false, depth: Number(process.env.MG_SELFTEST_DEPTH || 2), maxPages: Number(process.env.MG_SELFTEST_MAXPAGES || 500) });
   });
   await new Promise((r) => setTimeout(r, 1500)); // 等播放列表信息补全
   const all = [...found.values()];
@@ -173,7 +174,7 @@ async function selfTest(url) {
   for (const it of items) startTask(it, folder);
   const result = await done;
   await new Promise((r) => setTimeout(r, 300));
-  console.log(`SELFTEST ${JSON.stringify({ folder, found: all, existing, result })}`);
+  console.log(`SELFTEST ${JSON.stringify({ folder, message: lastMessage, found: all, existing, result })}`);
   app.quit();
 }
 

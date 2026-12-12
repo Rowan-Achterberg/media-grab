@@ -17,8 +17,35 @@ const MIN_BYTES = 48 * 1024;      // 更小的多半是提示音
 
 const ROOT = { settle: 5000, afterFound: 3000, max: 40000 };
 const SUB = { settle: 3500, afterFound: 2000, max: 20000 };
-const CONCURRENCY = 3;            // 同时打开的子页面数
-const MAX_PAGES = 120;            // 一次分析最多打开的页面总数
+const CONCURRENCY = 5;            // 同时打开的子页面数
+const DEFAULT_MAX_PAGES = 500;    // 一次分析最多打开的页面数（可在设置里改）
+
+// 把页面滑到底，触发“滑动加载”的内容；遇到“加载更多”按钮就点。直到页面不再变长为止。
+const SCROLL_ALL = `(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const more = /^(加载更多|查看更多|展开更多|显示更多|更多内容|点击加载更多|load more|show more|view more)$/i;
+  const scrollers = () => [document.scrollingElement || document.documentElement,
+    ...[...document.querySelectorAll('*')].filter((el) => el.scrollHeight > el.clientHeight + 200 && /(auto|scroll)/.test(getComputedStyle(el).overflowY)).slice(0, 5)];
+  const measure = () => document.querySelectorAll('a[href]').length + ':' + scrollers().map((el) => el.scrollHeight).join(',');
+  const started = Date.now();
+  let last = '';
+  let still = 0;
+  while (Date.now() - started < 60000 && still < 4) {
+    // 先往回滑一点再到底，确保“到底了”的监听每一轮都能重新触发
+    for (const el of scrollers()) { el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 400); }
+    await sleep(120);
+    for (const el of scrollers()) el.scrollTop = el.scrollHeight;
+    window.scrollTo(0, document.documentElement.scrollHeight);
+    for (const b of document.querySelectorAll('button, [role=button], a:not([href]), a[href^="javascript"], div, span')) {
+      if (b.children.length === 0 && more.test((b.innerText || '').trim()) && b.offsetParent) { try { b.click(); } catch (e) {} }
+    }
+    await sleep(700);
+    const now = measure();
+    if (now === last) still += 1; else { still = 0; last = now; }
+  }
+  window.scrollTo(0, 0);
+  return document.querySelectorAll('a[href]').length;
+})()`;
 
 const DOM_SCAN = `(() => {
   const media = [];
@@ -332,8 +359,11 @@ class Sniffer extends EventEmitter {
       const win = new BrowserWindow({
         width: 1180, height: 780, show: visible, autoHideMenuBar: true,
         title: 'MediaGrab 浏览窗口 — 登录或点击播放，完成后关闭本窗口',
-        webPreferences: { session: this.ses, sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
+        // 后台分析用离屏渲染：页面认为自己是可见的，会正常出帧。否则隐藏窗口里
+        // “滑动加载”和不少播放器的自动播放都不会触发。
+        webPreferences: { session: this.ses, sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, offscreen: !visible },
       });
+      if (!visible) { try { win.webContents.setFrameRate(10); } catch { /* 忽略 */ } }
       page.win = win;
       const wc = win.webContents;
       const wcId = wc.id;
@@ -355,6 +385,11 @@ class Sniffer extends EventEmitter {
         let links = [];
         if (this.running && this.runId === runId && !win.isDestroyed()) {
           await this._scan(page);
+          // 没有音视频的页面可能是列表：先滑到底把条目全部加载出来，再收集链接
+          if (!visible && !page.items.length && page.depth < this.maxDepth) {
+            try { await wc.mainFrame.executeJavaScript(SCROLL_ALL, true); } catch { /* 忽略 */ }
+            await this._scan(page);
+          }
           try { links = await wc.mainFrame.executeJavaScript(LINK_SCAN, true); } catch { links = []; }
         }
         page.closed = true;
@@ -403,7 +438,8 @@ class Sniffer extends EventEmitter {
   _enqueue(parent, links) {
     for (const l of links) {
       const key = pageKey(l.href);
-      if (this.visited.has(key) || this.pages.length >= MAX_PAGES) continue;
+      if (this.visited.has(key)) continue;
+      if (this.pages.length - 1 >= this.maxPages) { this.skipped += 1; continue; } // 超出上限的记下来，结束时告诉用户
       this.visited.add(key);
       this.queue.push(this._newPage(l.href, parent.depth + 1, parent, l.text));
     }
@@ -421,7 +457,7 @@ class Sniffer extends EventEmitter {
         this.donePages += 1;
         this._recommend(page);
         // 页面逻辑：有音视频的是内容页，到此为止；没有的当作下一级列表，继续深入
-        if (!page.items.length && page.depth < this.maxDepth) this._enqueue(page, pickLinks(links, page.url));
+        if (!page.items.length && page.depth < this.maxDepth) this._enqueue(page, pickLinks(links, page.url, { max: Infinity }));
         this._state();
         if (!this.queue.length && this.active === 0) this._finish();
         else this._pump();
@@ -451,7 +487,7 @@ class Sniffer extends EventEmitter {
    * visible=true：显示浏览窗口，供登录或手动点播放，直到用户关闭它（不自动跟进链接）。
    * depth：自动跟进的层数，0 表示只分析当前页面。
    */
-  async start(url, { visible = false, depth = 2 } = {}) {
+  async start(url, { visible = false, depth = 2, maxPages = DEFAULT_MAX_PAGES } = {}) {
     this.stop();
     this.runId += 1;
     const runId = this.runId;
@@ -467,6 +503,8 @@ class Sniffer extends EventEmitter {
     this.pageSeq = 0;
     this.visible = visible;
     this.maxDepth = visible ? 0 : Math.max(0, Math.min(3, Number(depth) || 0));
+    this.maxPages = Math.max(1, Number(maxPages) || DEFAULT_MAX_PAGES);
+    this.skipped = 0;
     this.running = true;
 
     const root = this._newPage(url, 0, null, '');
@@ -474,7 +512,7 @@ class Sniffer extends EventEmitter {
     const links = await this._visit(root, visible);
     if (this.runId !== runId || !this.running) return;
     if (root.error && !root.items.length) { this._finish(`页面打不开：${root.error}`); return; }
-    if (this.maxDepth > 0) this._enqueue(root, pickLinks(links, root.url));
+    if (this.maxDepth > 0) this._enqueue(root, pickLinks(links, root.url, { max: Infinity }));
     if (!this.queue.length) { this._finish(); return; }
     this._state();
     this._pump();
@@ -493,6 +531,9 @@ class Sniffer extends EventEmitter {
       if (page.win && !page.win.isDestroyed()) page.win.destroy();
     }
     let msg = message || '';
+    if (!msg && this.skipped) {
+      msg = `已达到页面上限 ${this.maxPages}，还有 ${this.skipped} 个条目没有分析。可在“设置”里调高“最多页面”后重新分析。`;
+    }
     if (!msg && !this.items.size) {
       msg = '没有发现可下载的音视频。如果页面需要登录或手动点击播放，请使用“手动浏览”。';
     }

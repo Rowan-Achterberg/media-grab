@@ -47,6 +47,7 @@ input, textarea { user-select: text; }
 .small-col { display: flex; flex-direction: column; gap: 0; }
 
 .setting { display: flex; flex-direction: column; gap: 2px; width: 340px; padding-top: 2px; }
+.setting.wide { width: 400px; }
 .setting-row { display: flex; align-items: center; gap: 10px; }
 .setting-row .lbl { width: 62px; font-size: 13px; font-weight: 600; flex: none; }
 .setting-row .val { width: 40px; font-variant-numeric: tabular-nums; font-weight: 600; color: var(--colorBrandForeground1); }

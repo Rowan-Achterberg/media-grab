@@ -43,11 +43,19 @@ function depthHint(d) {
   if (n === 0) return '只分析当前页面，不点开任何链接。适合链接本身就是播放页的情况。';
   if (n === 1) return '1 层：点开当前页面上的每个列表条目。适合“列表 → 播放页”的网站。';
   if (n === 2) return '2 层（推荐）：列表条目里没有音视频时再深入一层。适合“课程 → 章节 → 播放页”的网站。';
-  return '3 层：层级很深的网站才需要，分析时间明显变长（最多打开 120 个页面）。';
+  return '3 层：层级很深的网站才需要，分析时间明显变长。';
+}
+
+const MAX_PAGES_CHOICES = [100, 500, 1000, 3000];
+const RECOMMENDED_MAX_PAGES = 500;
+
+function maxPagesHint(n) {
+  const mins = Math.max(1, Math.round((n * 4) / 5 / 60));
+  return `最多打开 ${n} 个页面，超出的条目不分析并在结束时提示。每个页面约需 3–5 秒，同时分析 5 个，打满大约 ${mins} 分钟。`;
 }
 
 module.exports = {
-  DEPTH_CHOICES, RECOMMENDED_DEPTH, depthHint,
+  DEPTH_CHOICES, RECOMMENDED_DEPTH, depthHint, MAX_PAGES_CHOICES, RECOMMENDED_MAX_PAGES, maxPagesHint,
   RECOMMENDED_THREADS, SEGMENT_CHOICES, MIN_SPLIT_BYTES,
   recommendSegments, threadHint, segmentHint,
 };
