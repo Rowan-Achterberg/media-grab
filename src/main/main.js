@@ -30,7 +30,7 @@ function send(channel, payload) {
 
 function overlay() {
   const dark = nativeTheme.shouldUseDarkColors;
-  return { color: '#00000000', symbolColor: dark ? '#ffffff' : '#1b1b1b', height: 40 };
+  return { color: dark ? '#202020' : '#f3f3f3', symbolColor: dark ? '#ffffff' : '#1b1b1b', height: 40 };
 }
 
 function createWindow() {
@@ -39,16 +39,21 @@ function createWindow() {
     title: 'MediaGrab',
     titleBarStyle: 'hidden',
     titleBarOverlay: overlay(),
-    backgroundMaterial: 'mica',
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#202020' : '#f3f3f3',
-    show: false,
+    // 直接显示窗口。之前等 ready-to-show 事件再显示，在部分 Windows 电脑上该事件不触发，
+    // 结果程序在后台运行却没有界面。
+    show: true,
+    center: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true, nodeIntegration: false, sandbox: true,
     },
   });
-  win.once('ready-to-show', () => win.show());
   win.loadFile(path.join(__dirname, '../../dist/index.html'));
+  win.webContents.on('did-finish-load', () => { if (win && !win.isVisible()) win.show(); });
+  win.webContents.on('did-fail-load', (e, code, desc) => {
+    dialog.showErrorBox('MediaGrab 无法启动', `界面加载失败：${desc} (${code})`);
+  });
   win.on('closed', () => { win = null; });
   nativeTheme.on('updated', () => {
     if (!win || win.isDestroyed()) return;
@@ -153,11 +158,46 @@ async function selfTest(url) {
   app.quit();
 }
 
+// 自动化冒烟测试：启动真实窗口，确认界面可见且已渲染，把结果写到 MG_SMOKE 指向的文件后退出
+function smokeTest(file) {
+  const finish = (result, code) => {
+    try { fs.writeFileSync(file, JSON.stringify(result)); } catch { /* 忽略 */ }
+    app.exit(code);
+  };
+  const timer = setTimeout(() => finish({ ok: false, reason: 'timeout', visible: Boolean(win && win.isVisible()) }, 2), 30000);
+  win.webContents.once('did-finish-load', () => {
+    setTimeout(async () => {
+      clearTimeout(timer);
+      let rendered = false;
+      try { rendered = await win.webContents.executeJavaScript('Boolean(document.querySelector(".ribbon") && document.querySelector(".statusbar"))'); } catch { /* 忽略 */ }
+      const b = win.getBounds();
+      const result = { ok: win.isVisible() && rendered && !win.isMinimized(), visible: win.isVisible(), rendered, minimized: win.isMinimized(), bounds: b, platform: process.platform, arch: process.arch };
+      finish(result, result.ok ? 0 : 1);
+    }, 1500);
+  });
+}
+
+process.on('uncaughtException', (err) => {
+  try { dialog.showErrorBox('MediaGrab 出错了', String((err && err.stack) || err)); } catch { /* 忽略 */ }
+});
+
+// 只允许运行一个实例；再次启动时把已有窗口调到前台
+const single = process.env.MG_SELFTEST || process.env.MG_SMOKE ? true : app.requestSingleInstanceLock();
+if (!single) app.quit();
+app.on('second-instance', () => {
+  if (!win) { createWindow(); return; }
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+});
+
 app.whenReady().then(() => {
+  if (!single) return;
   Menu.setApplicationMenu(null);
   setup();
   if (process.env.MG_SELFTEST) { selfTest(process.env.MG_SELFTEST); return; }
   createWindow();
+  if (process.env.MG_SMOKE) smokeTest(process.env.MG_SMOKE);
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 

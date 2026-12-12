@@ -31,6 +31,14 @@ jobs:
       - run: npm ci
       - name: Build x64 and ARM64 installers
         run: npm run dist
+      - name: Smoke test the packaged app (window must be visible and rendered)
+        shell: pwsh
+        run: |
+          $env:MG_SMOKE = "$PWD\smoke.json"
+          $p = Start-Process -FilePath "release\win-unpacked\MediaGrab.exe" -PassThru
+          if (-not $p.WaitForExit(90000)) { $p.Kill(); throw "app did not exit within 90s" }
+          if (Test-Path smoke.json) { Get-Content smoke.json }
+          if ($p.ExitCode -ne 0) { throw "smoke test failed with exit code $($p.ExitCode)" }
       - uses: actions/upload-artifact@v4
         with:
           name: MediaGrab-installers
@@ -41,7 +49,7 @@ jobs:
         shell: bash
         run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
       - name: Publish release
-        if: github.event_name != 'pull_request'
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.version }}
